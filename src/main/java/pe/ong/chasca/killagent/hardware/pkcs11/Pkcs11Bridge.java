@@ -204,6 +204,7 @@ public class Pkcs11Bridge {
         CertificatePurpose effectivePurpose = purpose != null ? purpose : CertificatePurpose.AUTHENTICATION;
         List<Integer> candidateSlots = resolveSlotScanOrder(libraryFile, effectivePurpose);
         CryptoOperationException lastSlotError = null;
+        Integer fallbackSlotIndex = null;
 
         for (int slotIndex : candidateSlots) {
             Provider slotProvider = null;
@@ -211,6 +212,18 @@ public class Pkcs11Bridge {
                 slotProvider = configureSlotProvider(libraryFile, slotIndex);
                 KeyStore keyStore = KeyStore.getInstance("PKCS11", slotProvider);
                 keyStore.load(null, pin);
+
+                if (effectivePurpose == CertificatePurpose.SIGNATURE
+                        && findNonRepudiationCertificate(keyStore).isEmpty()) {
+                    if (fallbackSlotIndex == null) {
+                        fallbackSlotIndex = slotIndex;
+                    }
+                    logger.info(
+                            "Authenticated slotListIndex={} exposes only AUT certificate; continuing scan for Non-Repudiation (FIR) slot...",
+                            slotIndex);
+                    logoutAndUnload(slotProvider);
+                    continue;
+                }
 
                 final Provider loadedProvider = slotProvider;
                 this.activeProvider = loadedProvider;
@@ -230,6 +243,24 @@ public class Pkcs11Bridge {
                 lastSlotError = mapped;
                 logger.debug("Slot {} did not contain active DNIe token ({}). Trying next slot if available...",
                         slotIndex, mapped.getMessage());
+            }
+        }
+
+        if (fallbackSlotIndex != null) {
+            Provider fallbackProvider = null;
+            try {
+                fallbackProvider = configureSlotProvider(libraryFile, fallbackSlotIndex);
+                KeyStore keyStore = KeyStore.getInstance("PKCS11", fallbackProvider);
+                keyStore.load(null, pin);
+                final Provider loadedProvider = fallbackProvider;
+                this.activeProvider = loadedProvider;
+                logger.warn(
+                        "No dedicated FIR (Non-Repudiation) slot found; falling back to authenticated slotListIndex={} using {}",
+                        fallbackSlotIndex, libraryFile.getName());
+                return new Pkcs11Session(loadedProvider, keyStore, () -> logoutAndUnload(loadedProvider));
+            } catch (Throwable t) {
+                logoutAndUnload(fallbackProvider);
+                throw CryptoOperationException.fromPkcs11Exception(t, fallbackAttempts);
             }
         }
 
@@ -260,24 +291,15 @@ public class Pkcs11Bridge {
                     KeyStore ks = KeyStore.getInstance("PKCS11", probeProvider);
                     ks.load(null, null);
 
-                    Enumeration<String> aliases = ks.aliases();
-                    while (aliases.hasMoreElements()) {
-                        String alias = aliases.nextElement();
-                        Certificate cert = ks.getCertificate(alias);
-                        if (cert instanceof X509Certificate x509) {
-                            boolean[] ku = x509.getKeyUsage();
-                            boolean hasNonRepudiation = ku != null && ku.length > 1 && ku[1];
-                            String subjectDn = x509.getSubjectX500Principal() != null
-                                    ? x509.getSubjectX500Principal().getName()
-                                    : "";
-                            if (hasNonRepudiation || FIR_SUBJECT_PATTERN.matcher(subjectDn).matches()) {
-                                preferredSlots.add(slotIndex);
-                                logger.info(
-                                        "Detected Non-Repudiation (FIR) certificate on slotListIndex={} [Subject={}]",
-                                        slotIndex, subjectDn);
-                                break;
-                            }
-                        }
+                    Optional<X509Certificate> nonRepudiationCert = findNonRepudiationCertificate(ks);
+                    if (nonRepudiationCert.isPresent()) {
+                        String subjectDn = nonRepudiationCert.get().getSubjectX500Principal() != null
+                                ? nonRepudiationCert.get().getSubjectX500Principal().getName()
+                                : "";
+                        preferredSlots.add(slotIndex);
+                        logger.info(
+                                "Detected Non-Repudiation (FIR) certificate on slotListIndex={} [Subject={}]",
+                                slotIndex, subjectDn);
                     }
                 } catch (Exception ex) {
                     logger.debug("Unauthenticated public slot probe skipped slotListIndex={}: {}",
@@ -289,10 +311,65 @@ public class Pkcs11Bridge {
         }
 
         LinkedHashSet<Integer> ordered = new LinkedHashSet<>(preferredSlots);
+        if (purpose == CertificatePurpose.SIGNATURE && preferredSlots.isEmpty()) {
+            // RENIEC/IDPlugClassic DNIe 3.0 blocks unauthenticated KeyStore.load(null,null) and exposes
+            // AUT on slot 0 and FIR (Non-Repudiation) on slot 1; probe slot 1 first before slot 0.
+            ordered.add(1);
+        }
         for (int slotIndex = 0; slotIndex < MAX_SLOT_SCAN_INDEX; slotIndex++) {
             ordered.add(slotIndex);
         }
         return new ArrayList<>(ordered);
+    }
+
+    /**
+     * Attempts an unauthenticated, read-only lookup ({@code KeyStore.load(null, null)}, never invoking
+     * {@code C_Login}) of the Non-Repudiation ({@code FIR}) X.509 certificate across PKCS#11 slots.
+     *
+     * @param libraryFile native PKCS#11 middleware DLL file
+     * @return public Non-Repudiation certificate if readable without PIN, or {@link Optional#empty()}
+     */
+    public synchronized Optional<X509Certificate> findPublicSigningCertificate(File libraryFile) {
+        if (libraryFile == null || !libraryFile.isFile() || activeProvider != null) {
+            return Optional.empty();
+        }
+        for (int slotIndex = 0; slotIndex < MAX_SLOT_SCAN_INDEX; slotIndex++) {
+            Provider probeProvider = null;
+            try {
+                probeProvider = configureSlotProvider(libraryFile, slotIndex);
+                KeyStore ks = KeyStore.getInstance("PKCS11", probeProvider);
+                ks.load(null, null);
+                Optional<X509Certificate> cert = findNonRepudiationCertificate(ks);
+                if (cert.isPresent()) {
+                    return cert;
+                }
+            } catch (Exception ex) {
+                logger.debug("Unauthenticated signing certificate lookup skipped slotListIndex={}: {}",
+                        slotIndex, ex.getMessage());
+            } finally {
+                logoutAndUnload(probeProvider);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<X509Certificate> findNonRepudiationCertificate(KeyStore ks) throws Exception {
+        Enumeration<String> aliases = ks.aliases();
+        while (aliases.hasMoreElements()) {
+            String alias = aliases.nextElement();
+            Certificate cert = ks.getCertificate(alias);
+            if (cert instanceof X509Certificate x509) {
+                boolean[] ku = x509.getKeyUsage();
+                boolean hasNonRepudiation = ku != null && ku.length > 1 && ku[1];
+                String subjectDn = x509.getSubjectX500Principal() != null
+                        ? x509.getSubjectX500Principal().getName()
+                        : "";
+                if (hasNonRepudiation || FIR_SUBJECT_PATTERN.matcher(subjectDn).matches()) {
+                    return Optional.of(x509);
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     private Provider configureSlotProvider(File libraryFile, int slotListIndex) throws Exception {

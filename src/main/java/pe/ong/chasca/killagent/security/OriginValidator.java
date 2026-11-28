@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Strict RFC 6454 Web Origin validator protecting the local WebSocket loopback server
@@ -22,10 +23,13 @@ import java.util.Set;
  *     <li>Supports exact canonical origins, HTTPS subdomain wildcards (e.g., {@code https://*.pages.dev}
  *     pinned to effective port {@code 443} with non-empty dot-bounded labels), and loopback arbitrary-port
  *     wildcards strictly restricted to {@code localhost} and {@code 127.0.0.1} (e.g., {@code http://localhost:*}).</li>
- *     <li>Origins containing userinfo, non-root paths, query strings, fragments, or non-HTTP(S) schemes are rejected.</li>
+ *     <li>Origins containing userinfo, non-empty paths (including {@code "/"}), query strings, fragments,
+ *     leading/trailing whitespace, control characters, malformed ports, or non-HTTP(S) schemes are rejected.</li>
  * </ul>
  */
 public final class OriginValidator {
+
+    private static final Pattern STRICT_PORT_PATTERN = Pattern.compile("^[1-9][0-9]{0,4}$");
 
     private record ParsedOrigin(String scheme, String host, int effectivePort) {}
 
@@ -54,9 +58,9 @@ public final class OriginValidator {
             if (pattern != null) {
                 patterns.add(pattern);
             } else {
-                String normalized = normalizeOrigin(trimmed);
-                if (!normalized.isEmpty()) {
-                    exact.add(normalized);
+                ParsedOrigin parsed = parseConfigOrigin(trimmed);
+                if (parsed != null) {
+                    exact.add(formatCanonical(parsed));
                 }
             }
         }
@@ -69,25 +73,27 @@ public final class OriginValidator {
      * Validates an incoming HTTP {@code Origin} header value against the compiled Zero Trust whitelist.
      *
      * @param originHeader raw value of the HTTP {@code Origin} header during WebSocket upgrade
-     * @return {@code true} if and only if the origin passes RFC 6454 canonical parsing and matches
+     * @return {@code true} if and only if the origin passes strict RFC 6454 canonical parsing and matches
      *         an authorized exact entry or bounded wildcard policy
      */
     public boolean isAllowed(String originHeader) {
-        if (originHeader == null || originHeader.isBlank()) {
+        if (originHeader == null || originHeader.isEmpty()) {
             return false;
         }
-        if ("null".equalsIgnoreCase(originHeader.trim())) {
-            // Reject sandboxed iframe / file:// 'null' origins per Zero Trust policy
+        if (containsWhitespaceOrControl(originHeader)
+                || "null".equalsIgnoreCase(originHeader)
+                || originHeader.endsWith("/")) {
+            return false;
+        }
+
+        ParsedOrigin parsed = parseStrictHeaderOrigin(originHeader);
+        if (parsed == null) {
             return false;
         }
         if (allowWildcardInDev) {
             return true;
         }
 
-        ParsedOrigin parsed = parseOrigin(originHeader);
-        if (parsed == null) {
-            return false;
-        }
         String canonical = formatCanonical(parsed);
         if (normalizedAllowedOrigins.contains(canonical)) {
             return true;
@@ -110,11 +116,11 @@ public final class OriginValidator {
     }
 
     /**
-     * Canonicalizes an Origin string to 'scheme://host[:non-default-port]' in lowercase.
-     * Prevents prefix bypasses such as 'https://chaska.ong.pe.attacker.com'.
+     * Canonicalizes a strict Origin string to {@code scheme://host[:non-default-port]} in lowercase.
+     * Prevents prefix bypasses such as {@code https://chaska.ong.pe.attacker.com}.
      */
     static String normalizeOrigin(String rawOrigin) {
-        ParsedOrigin parsed = parseOrigin(rawOrigin);
+        ParsedOrigin parsed = parseStrictHeaderOrigin(rawOrigin);
         return parsed != null ? formatCanonical(parsed) : "";
     }
 
@@ -134,7 +140,7 @@ public final class OriginValidator {
         // 2. Any-port wildcard strictly for loopback hosts (localhost / 127.0.0.1)
         if (raw.endsWith(":*")) {
             String prefix = raw.substring(0, raw.length() - 2);
-            ParsedOrigin parsed = parseOrigin(prefix);
+            ParsedOrigin parsed = parseConfigOrigin(prefix);
             if (parsed != null && ("localhost".equals(parsed.host()) || "127.0.0.1".equals(parsed.host()))) {
                 return new WildcardPattern(parsed.scheme(), parsed.host(), true);
             }
@@ -151,22 +157,44 @@ public final class OriginValidator {
         return !labelPrefix.isEmpty() && !labelPrefix.startsWith(".") && !labelPrefix.endsWith(".");
     }
 
-    private static ParsedOrigin parseOrigin(String rawOrigin) {
+    private static ParsedOrigin parseConfigOrigin(String rawConfigOrigin) {
+        if (rawConfigOrigin == null) {
+            return null;
+        }
+        String trimmed = rawConfigOrigin.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return parseStrictHeaderOrigin(trimmed);
+    }
+
+    private static ParsedOrigin parseStrictHeaderOrigin(String originHeader) {
+        if (originHeader == null || originHeader.isEmpty()) {
+            return null;
+        }
+        if (containsWhitespaceOrControl(originHeader)
+                || "null".equalsIgnoreCase(originHeader)
+                || originHeader.endsWith("/")) {
+            return null;
+        }
+
         try {
-            URI uri = URI.create(rawOrigin.trim());
+            URI uri = URI.create(originHeader);
             String scheme = uri.getScheme();
             String host = uri.getHost();
-            int port = uri.getPort();
+            String rawAuthority = uri.getRawAuthority();
 
-            if (scheme == null || host == null || host.isBlank()) {
+            if (scheme == null || host == null || host.isBlank() || rawAuthority == null) {
                 return null;
             }
-            // Reject origins containing userinfo, paths (other than empty or '/'), query, or fragment
-            if (uri.getUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            if (uri.getUserInfo() != null
+                    || uri.getRawUserInfo() != null
+                    || uri.getRawQuery() != null
+                    || uri.getRawFragment() != null) {
                 return null;
             }
             String path = uri.getRawPath();
-            if (path != null && !path.isEmpty() && !"/".equals(path)) {
+            if (path != null && !path.isEmpty()) {
                 return null;
             }
 
@@ -175,11 +203,71 @@ public final class OriginValidator {
                 return null;
             }
 
-            int effectivePort = (port != -1) ? port : ("https".equals(lowerScheme) ? 443 : 80);
+            int explicitPort = parseStrictPortFromAuthority(rawAuthority);
+            if (explicitPort == Integer.MIN_VALUE) {
+                return null;
+            }
+
+            int effectivePort = (explicitPort != -1)
+                    ? explicitPort
+                    : ("https".equals(lowerScheme) ? 443 : 80);
             return new ParsedOrigin(lowerScheme, host.toLowerCase(Locale.ROOT), effectivePort);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * Validates port syntax directly against {@code rawAuthority}.
+     *
+     * @return {@code -1} if no port delimiter is present, {@code 1..65535} if a strictly formatted port is present,
+     *         or {@link Integer#MIN_VALUE} if authority/port syntax is invalid.
+     */
+    private static int parseStrictPortFromAuthority(String rawAuthority) {
+        if (rawAuthority.indexOf('@') != -1) {
+            return Integer.MIN_VALUE;
+        }
+
+        int colonAfterHostIdx;
+        if (rawAuthority.startsWith("[")) {
+            int closeBracketIdx = rawAuthority.indexOf(']');
+            if (closeBracketIdx <= 1) {
+                return Integer.MIN_VALUE;
+            }
+            if (closeBracketIdx + 1 == rawAuthority.length()) {
+                return -1;
+            }
+            if (rawAuthority.charAt(closeBracketIdx + 1) != ':') {
+                return Integer.MIN_VALUE;
+            }
+            colonAfterHostIdx = closeBracketIdx + 1;
+        } else {
+            colonAfterHostIdx = rawAuthority.indexOf(':');
+            if (colonAfterHostIdx == -1) {
+                return -1;
+            }
+        }
+
+        String portPart = rawAuthority.substring(colonAfterHostIdx + 1);
+        if (!STRICT_PORT_PATTERN.matcher(portPart).matches()) {
+            return Integer.MIN_VALUE;
+        }
+
+        int parsedPort = Integer.parseInt(portPart);
+        if (parsedPort < 1 || parsedPort > 65535) {
+            return Integer.MIN_VALUE;
+        }
+        return parsedPort;
+    }
+
+    private static boolean containsWhitespaceOrControl(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (Character.isWhitespace(c) || Character.isISOControl(c)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String formatCanonical(ParsedOrigin parsed) {

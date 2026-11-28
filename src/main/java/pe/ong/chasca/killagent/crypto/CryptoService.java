@@ -9,6 +9,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import pe.ong.chasca.killagent.config.AgentConfig;
 import pe.ong.chasca.killagent.hardware.CardReaderManager;
+import pe.ong.chasca.killagent.hardware.CardType;
+import pe.ong.chasca.killagent.hardware.HardwareListener;
 import pe.ong.chasca.killagent.hardware.HardwareStatus;
 import pe.ong.chasca.killagent.hardware.pkcs11.Pkcs11Bridge;
 import pe.ong.chasca.killagent.server.dto.ErrorCode;
@@ -27,24 +29,38 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
- * Core Zero Trust cryptographic mediator coordinating physical RENIEC DNIe (PKCS#11)
- * operations with strict certificate {@code KeyUsage} separation (Peruvian Law N° 27269),
- * RFC 8017 PAdES {@code DigestInfo} framing, and deterministic PIN memory zeroization.
+ * Core Zero Trust cryptographic mediator coordinating physical RENIEC DNIe
+ * (PKCS#11)
+ * operations with strict certificate {@code KeyUsage} separation (Peruvian Law
+ * N° 27269),
+ * RFC 8017 PAdES {@code DigestInfo} framing, and deterministic PIN memory
+ * zeroization.
  * <p>
  * <strong>Security &amp; Hardware Invariants:</strong>
  * <ul>
- *     <li><strong>Zero-String PIN Lifecycle:</strong> Raw {@code char[]} PINs are adopted into
- *     {@link PinBuffer#adopt(char[])} and wiped in both {@code try-with-resources} and an outer
- *     {@code finally} block, guaranteeing immediate {@code '\0'} zeroization regardless of outcome.</li>
- *     <li><strong>Ephemeral PKCS#11 Sessions:</strong> Every operation opens a fresh {@link Pkcs11Bridge.Pkcs11Session},
- *     executes {@code Signature.sign()} on the smart card, and immediately executes {@code C_Logout}
- *     on session close so no authenticated token state lingers between requests.</li>
- *     <li><strong>KeyUsage Strictness:</strong> Authentication challenges prefer the Authentication
- *     certificate ({@code digitalSignature && !nonRepudiation}), whereas document digest signatures
- *     prefer the Non-Repudiation / Content Commitment certificate ({@code keyUsage[1] == true}).</li>
- *     <li><strong>Attempt Counter Protection:</strong> Tracks an internal retry estimator
- *     ({@link #hardwarePinAttemptEstimator}) to surface {@code attemptsRemaining} on {@code PIN_INCORRECT}
- *     without ever issuing redundant PKCS#11 logins.</li>
+ * <li><strong>Zero-String PIN Lifecycle:</strong> Raw {@code char[]} PINs are
+ * adopted into
+ * {@link PinBuffer#adopt(char[])} and wiped in both {@code try-with-resources}
+ * and an outer
+ * {@code finally} block, guaranteeing immediate {@code '\0'} zeroization
+ * regardless of outcome.</li>
+ * <li><strong>Ephemeral PKCS#11 Sessions:</strong> Every operation opens a
+ * fresh {@link Pkcs11Bridge.Pkcs11Session},
+ * executes {@code Signature.sign()} on the smart card, and immediately executes
+ * {@code C_Logout}
+ * on session close so no authenticated token state lingers between
+ * requests.</li>
+ * <li><strong>KeyUsage Strictness:</strong> Authentication challenges prefer
+ * the Authentication
+ * certificate ({@code digitalSignature && !nonRepudiation}), whereas document
+ * digest signatures
+ * prefer the Non-Repudiation / Content Commitment certificate
+ * ({@code keyUsage[1] == true}).</li>
+ * <li><strong>Attempt Counter Protection:</strong> Tracks an internal retry
+ * estimator
+ * ({@link #hardwarePinAttemptEstimator}) to surface {@code attemptsRemaining}
+ * on {@code PIN_INCORRECT}
+ * without ever issuing redundant PKCS#11 logins.</li>
  * </ul>
  */
 public class CryptoService {
@@ -56,43 +72,148 @@ public class CryptoService {
     private final CardReaderManager cardReaderManager;
     private final Pkcs11Bridge pkcs11Bridge;
     private final AtomicInteger hardwarePinAttemptEstimator = new AtomicInteger(3);
+    private volatile SigningCertificateInfo cachedSigningCertificate;
 
     /**
-     * Constructs the cryptographic mediator wired to hardware status monitoring and PKCS#11 bridge.
+     * In-memory snapshot of the Non-Repudiation signing certificate for the active
+     * smartcard session.
+     */
+    public record SigningCertificateInfo(
+            String certificatePem,
+            String certificateDni,
+            String certificateSerialNumber) {
+        public static final SigningCertificateInfo EMPTY = new SigningCertificateInfo(null, null, null);
+    }
+
+    /**
+     * Constructs the cryptographic mediator wired to hardware status monitoring and
+     * PKCS#11 bridge.
      *
      * @param config            validated immutable runtime configuration
-     * @param cardReaderManager PC/SC hardware monitor providing live card presence, ATR, and reader metadata
+     * @param cardReaderManager PC/SC hardware monitor providing live card presence,
+     *                          ATR, and reader metadata
      * @param pkcs11Bridge      SunPKCS11 native DLL session bridge
      */
     public CryptoService(
             AgentConfig config,
             CardReaderManager cardReaderManager,
-            Pkcs11Bridge pkcs11Bridge
-    ) {
+            Pkcs11Bridge pkcs11Bridge) {
         this.config = config;
         this.cardReaderManager = cardReaderManager;
         this.pkcs11Bridge = pkcs11Bridge;
+        if (this.cardReaderManager != null) {
+            this.cardReaderManager.addListener(new HardwareListener() {
+                @Override
+                public void onCardInserted(String readerName, CardType cardType) {
+                    clearCachedSigningCertificate();
+                }
+
+                @Override
+                public void onCardRemoved(String readerName) {
+                    clearCachedSigningCertificate();
+                }
+
+                @Override
+                public void onReaderStatusChanged(boolean readerPresent, String readerName) {
+                    if (!readerPresent) {
+                        clearCachedSigningCertificate();
+                    }
+                }
+            });
+        }
     }
 
     /**
-     * Resets the estimated hardware PIN attempt counter (e.g., when a new card is inserted).
+     * Clears any Non-Repudiation signing certificate cached in RAM for the current
+     * card session.
+     */
+    public void clearCachedSigningCertificate() {
+        this.cachedSigningCertificate = null;
+    }
+
+    /**
+     * Returns the in-memory cached signing certificate if a card is currently
+     * inserted and cached,
+     * or {@link Optional#empty()} without touching PKCS#11 or prompting for a PIN.
+     */
+    public Optional<SigningCertificateInfo> getCachedSigningCertificateIfPresent() {
+        HardwareStatus status = cardReaderManager != null ? cardReaderManager.getStatus() : null;
+        if (status == null || !status.readerPresent() || !status.cardPresent()) {
+            this.cachedSigningCertificate = null;
+            return Optional.empty();
+        }
+        return Optional.ofNullable(this.cachedSigningCertificate);
+    }
+
+    /**
+     * Returns the Non-Repudiation signing certificate without ever opening a PIN
+     * prompt.
+     * Uses the in-memory RAM cache from the current card session or, if
+     * unavailable, attempts
+     * an unauthenticated PKCS#11 public certificate lookup
+     * ({@code KeyStore.load(null, null)}).
+     *
+     * @return certificate details if obtainable without PIN, otherwise
+     *         {@link SigningCertificateInfo#EMPTY}
+     */
+    public SigningCertificateInfo getSigningCertificateWithoutPin() {
+        HardwareStatus status = cardReaderManager != null ? cardReaderManager.getStatus() : null;
+        if (status == null || !status.readerPresent() || !status.cardPresent()) {
+            this.cachedSigningCertificate = null;
+            return SigningCertificateInfo.EMPTY;
+        }
+
+        SigningCertificateInfo cached = this.cachedSigningCertificate;
+        if (cached != null) {
+            return cached;
+        }
+
+        try {
+            Optional<File> dllOpt = pkcs11Bridge.findPkcs11Library(status.cardType());
+            if (dllOpt.isPresent()) {
+                Optional<X509Certificate> publicCert = pkcs11Bridge.findPublicSigningCertificate(dllOpt.get());
+                if (publicCert.isPresent()) {
+                    X509Certificate cert = publicCert.get();
+                    verifyCertificateValidity(cert);
+                    SigningCertificateInfo info = buildSigningCertificateInfo(cert);
+                    this.cachedSigningCertificate = info;
+                    return info;
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Unauthenticated signing certificate lookup did not return a certificate: {}", e.getMessage());
+        }
+
+        return SigningCertificateInfo.EMPTY;
+    }
+
+    /**
+     * Resets the estimated hardware PIN attempt counter (e.g., when a new card is
+     * inserted).
      */
     public void resetEstimatedPinAttempts() {
         hardwarePinAttemptEstimator.set(3);
     }
 
     /**
-     * Signs an authentication challenge nonce using the DNIe Authentication certificate
-     * ({@code KeyUsage: digitalSignature} without {@code nonRepudiation}) via {@code SHA256withRSA}.
+     * Signs an authentication challenge nonce using the DNIe Authentication
+     * certificate
+     * ({@code KeyUsage: digitalSignature} without {@code nonRepudiation}) via
+     * {@code SHA256withRSA}.
      * <p>
-     * Adopts and deterministically zeroizes {@code rawPin} in memory, validates card presence and
-     * certificate temporal validity ({@code checkValidity()}), and enriches returned metadata with
+     * Adopts and deterministically zeroizes {@code rawPin} in memory, validates
+     * card presence and
+     * certificate temporal validity ({@code checkValidity()}), and enriches
+     * returned metadata with
      * citizen DNI, full name, serial number, reader name, card generation, and ATR.
      *
-     * @param rawPin mutable {@code char[]} PIN captured locally; wiped in-place before return
+     * @param rawPin mutable {@code char[]} PIN captured locally; wiped in-place
+     *               before return
      * @param nonce  backend-issued challenge string (hexadecimal or UTF-8)
-     * @return {@link AuthChallengeResult} containing Base64 signature, PEM certificate, and metadata
-     * @throws CryptoOperationException on missing card, invalid/locked PIN, expired cert, or PKCS#11 fault
+     * @return {@link AuthChallengeResult} containing Base64 signature, PEM
+     *         certificate, and metadata
+     * @throws CryptoOperationException on missing card, invalid/locked PIN, expired
+     *                                  cert, or PKCS#11 fault
      */
     public AuthChallengeResult signAuthChallenge(char[] rawPin, String nonce) throws CryptoOperationException {
         try (PinBuffer safePin = PinBuffer.adopt(rawPin)) {
@@ -126,6 +247,7 @@ public class CryptoService {
                 Map<String, String> meta = extractCertificateMetadata(cert);
                 enrichWithHardwareMetadata(meta);
                 cardReaderManager.updateDetectedCardholderIdentity(meta.get("dni"), meta.get("fullName"));
+                tryCacheNonRepudiationCertificate(ks);
 
                 logger.info("Authentication challenge signed via physical DNIe (alias={}, reader={}, serial={})",
                         authAlias, meta.get("readerName"), meta.get("certificateSerialNumber"));
@@ -148,19 +270,28 @@ public class CryptoService {
     }
 
     /**
-     * Signs a 32-byte SHA-256 document digest for PAdES-LTV digital signatures using
-     * strictly the DNIe Non-Repudiation / Content Commitment certificate ({@code keyUsage[1] == true}).
+     * Signs a 32-byte SHA-256 document digest for PAdES-LTV digital signatures
+     * using
+     * strictly the DNIe Non-Repudiation / Content Commitment certificate
+     * ({@code keyUsage[1] == true}).
      * <p>
-     * By default ({@link AgentConfig.DocumentDigestSignMode#PADES_DIGEST_INFO}), wraps the 32-byte
-     * hash in an RFC 8017 ASN.1 {@code DigestInfo} structure and signs with {@code NONEwithRSA};
-     * if a specific PKCS#11 driver rejects raw {@code CKM_RSA_PKCS} ({@code NONEwithRSA}), automatically
+     * By default ({@link AgentConfig.DocumentDigestSignMode#PADES_DIGEST_INFO}),
+     * wraps the 32-byte
+     * hash in an RFC 8017 ASN.1 {@code DigestInfo} structure and signs with
+     * {@code NONEwithRSA};
+     * if a specific PKCS#11 driver rejects raw {@code CKM_RSA_PKCS}
+     * ({@code NONEwithRSA}), automatically
      * falls back to {@code SHA256withRSA} over the raw hash bytes.
      *
-     * @param rawPin          mutable {@code char[]} PIN captured locally; wiped in-place before return
+     * @param rawPin          mutable {@code char[]} PIN captured locally; wiped
+     *                        in-place before return
      * @param slotId          target Ch'aska signature slot identifier
-     * @param documentHashHex 64-character hexadecimal SHA-256 digest of the PDF signed content
-     * @return {@link DocumentDigestResult} containing the Base64 signature, canonical Subject DN, and PEM cert
-     * @throws CryptoOperationException on missing card, invalid/locked PIN, expired cert, or PKCS#11 fault
+     * @param documentHashHex 64-character hexadecimal SHA-256 digest of the PDF
+     *                        signed content
+     * @return {@link DocumentDigestResult} containing the Base64 signature,
+     *         canonical Subject DN, and PEM cert
+     * @throws CryptoOperationException on missing card, invalid/locked PIN, expired
+     *                                  cert, or PKCS#11 fault
      */
     public DocumentDigestResult signDocumentDigest(char[] rawPin, String slotId, String documentHashHex)
             throws CryptoOperationException {
@@ -169,7 +300,8 @@ public class CryptoService {
             validatePinNonEmpty(safePin);
 
             if (slotId == null || slotId.isBlank()) {
-                throw new CryptoOperationException(ErrorCode.MALFORMED_REQUEST, "El identificador de firma (slotId) es obligatorio.");
+                throw new CryptoOperationException(ErrorCode.MALFORMED_REQUEST,
+                        "El identificador de firma (slotId) es obligatorio.");
             }
 
             byte[] rawSha256Bytes = RsaDigestInfoHelper.decodeSha256Hex(documentHashHex);
@@ -195,6 +327,7 @@ public class CryptoService {
 
             File dllFile = resolvePkcs11DriverOrThrow();
             int nextEstimatedOnFailure = Math.max(0, hardwarePinAttemptEstimator.get() - 1);
+            long pkcs11OpenNs = System.nanoTime();
 
             try (Pkcs11Bridge.Pkcs11Session session = pkcs11Bridge.openSession(
                     safePin.getPin(), dllFile, nextEstimatedOnFailure, CertificatePurpose.SIGNATURE)) {
@@ -207,6 +340,7 @@ public class CryptoService {
                 verifyCertificateValidity(cert);
 
                 PrivateKey privateKey = (PrivateKey) ks.getKey(signAlias, null);
+                long chipSignStartNs = System.nanoTime();
                 byte[] signatureBytes;
                 try {
                     Signature sig = session.provider() != null
@@ -219,7 +353,8 @@ public class CryptoService {
                     if (!"NONEwithRSA".equalsIgnoreCase(jcaAlgorithm)) {
                         throw primaryEx;
                     }
-                    logger.warn("PKCS#11 NONEwithRSA failed on alias={}, falling back to SHA256withRSA over hash bytes: {}",
+                    logger.warn(
+                            "PKCS#11 NONEwithRSA failed on alias={}, falling back to SHA256withRSA over hash bytes: {}",
                             signAlias, primaryEx.getMessage());
                     Signature fallbackSig = session.provider() != null
                             ? Signature.getInstance("SHA256withRSA", session.provider())
@@ -228,24 +363,32 @@ public class CryptoService {
                     fallbackSig.update(rawSha256Bytes);
                     signatureBytes = fallbackSig.sign();
                 }
+                double chipRsaSignMs = (System.nanoTime() - chipSignStartNs) / 1_000_000.0;
+                double pkcs11SessionMs = (System.nanoTime() - pkcs11OpenNs) / 1_000_000.0;
 
                 String signatureValue = Base64.getEncoder().encodeToString(signatureBytes);
                 String pem = encodeCertificateToPem(cert);
                 Map<String, String> meta = extractCertificateMetadata(cert);
                 cardReaderManager.updateDetectedCardholderIdentity(meta.get("dni"), meta.get("fullName"));
+                String dni = meta.getOrDefault("dni", "UNKNOWN");
+                String serialNumber = meta.get("certificateSerialNumber");
+                this.cachedSigningCertificate = new SigningCertificateInfo(pem, dni, serialNumber);
 
-                logger.info("Document digest signed via physical DNIe Non-Repudiation key (alias={}, slotId={})",
-                        signAlias, slotId);
+                logger.info(
+                        "Document digest signed via physical DNIe Non-Repudiation key (alias={}, slotId={}, pkcs11SessionMs={}, chipRsaSignMs={})",
+                        signAlias,
+                        slotId,
+                        String.format(java.util.Locale.US, "%.3f", pkcs11SessionMs),
+                        String.format(java.util.Locale.US, "%.3f", chipRsaSignMs));
 
                 return new DocumentDigestResult(
                         slotId.trim(),
-                        meta.getOrDefault("dni", "UNKNOWN"),
+                        dni,
                         cleanHashHex,
                         signatureValue,
                         formatCanonicalReniecDn(cert),
-                        meta.get("certificateSerialNumber"),
-                        pem
-                );
+                        serialNumber,
+                        pem);
             } catch (CryptoOperationException coe) {
                 if (coe.getErrorCode() == ErrorCode.PIN_INCORRECT) {
                     hardwarePinAttemptEstimator.set(nextEstimatedOnFailure);
@@ -264,14 +407,15 @@ public class CryptoService {
     }
 
     /**
-     * Encodes an X.509 certificate into standard 64-column PEM format ({@code BEGIN/END CERTIFICATE}).
+     * Encodes an X.509 certificate into standard 64-column PEM format
+     * ({@code BEGIN/END CERTIFICATE}).
      *
      * @param certificate X.509 certificate extracted from the smart card keystore
      * @return PEM-encoded certificate string
      */
     public static String encodeCertificateToPem(X509Certificate certificate) {
         try {
-            String b64 = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(certificate.getEncoded());
+            String b64 = Base64.getMimeEncoder(64, new byte[] { '\n' }).encodeToString(certificate.getEncoded());
             return "-----BEGIN CERTIFICATE-----\n" + b64 + "\n-----END CERTIFICATE-----";
         } catch (Exception e) {
             throw new IllegalStateException("Error encoding X.509 certificate to PEM", e);
@@ -283,14 +427,12 @@ public class CryptoService {
         if (!status.readerPresent()) {
             throw new CryptoOperationException(
                     ErrorCode.CARD_NOT_PRESENT,
-                    "No se detectó ningún lector de tarjetas inteligentes conectado a la estación de trabajo."
-            );
+                    "No se detectó ningún lector de tarjetas inteligentes conectado a la estación de trabajo.");
         }
         if (!status.cardPresent()) {
             throw new CryptoOperationException(
                     ErrorCode.CARD_NOT_PRESENT,
-                    "Inserte su DNI Electrónico (DNIe) en el lector para continuar."
-            );
+                    "Inserte su DNI Electrónico (DNIe) en el lector para continuar.");
         }
     }
 
@@ -298,8 +440,7 @@ public class CryptoService {
         if (safePin.length() < 4) {
             throw new CryptoOperationException(
                     ErrorCode.PIN_INCORRECT,
-                    "El PIN del DNIe debe contener al menos 4 dígitos."
-            );
+                    "El PIN del DNIe debe contener al menos 4 dígitos.");
         }
     }
 
@@ -308,14 +449,17 @@ public class CryptoService {
         return pkcs11Bridge.findPkcs11Library(status.cardType())
                 .orElseThrow(() -> new CryptoOperationException(
                         ErrorCode.PKCS11_ERROR,
-                        "No se encontró el driver PKCS#11 de RENIEC/IDEMIA (" + config.reniecPkcs11DllPathDni3() + "). Instale IDPlugClassic."
-                ));
+                        "No se encontró el driver PKCS#11 de RENIEC/IDEMIA (" + config.reniecPkcs11DllPathDni3()
+                                + "). Instale IDPlugClassic."));
     }
 
     /**
-     * Differentiates between DNIe Authentication and Non-Repudiation Digital Signature certificates.
-     * Prefers Non-Repudiation / Content Commitment for SIGNATURE; if the active hardware slot only
-     * exposes an active DigitalSignature key entry (e.g., IDPlugClassic slot 0), falls back to it cleanly.
+     * Differentiates between DNIe Authentication and Non-Repudiation Digital
+     * Signature certificates.
+     * Prefers Non-Repudiation / Content Commitment for SIGNATURE; if the active
+     * hardware slot only
+     * exposes an active DigitalSignature key entry (e.g., IDPlugClassic slot 0),
+     * falls back to it cleanly.
      */
     String selectCertificateAlias(KeyStore ks, CertificatePurpose purpose) throws Exception {
         String secondaryAuthCandidate = null;
@@ -365,7 +509,8 @@ public class CryptoService {
                 return firSubjectCandidate;
             }
             if (secondarySignatureCandidate != null) {
-                logger.warn("No dedicated FIR (Non-Repudiation) certificate exposed on active PKCS#11 slot; using fallback hardware certificate alias '{}' for signing.",
+                logger.warn(
+                        "No dedicated FIR (Non-Repudiation) certificate exposed on active PKCS#11 slot; using fallback hardware certificate alias '{}' for signing.",
                         secondarySignatureCandidate);
                 return secondarySignatureCandidate;
             }
@@ -380,8 +525,48 @@ public class CryptoService {
                 : "Autenticación Digital";
         throw new CryptoOperationException(
                 ErrorCode.PKCS11_ERROR,
-                "El DNIe insertado no contiene un certificado activo habilitado para " + missingType + "."
-        );
+                "El DNIe insertado no contiene un certificado activo habilitado para " + missingType + ".");
+    }
+
+    private void tryCacheNonRepudiationCertificate(KeyStore ks) {
+        try {
+            Enumeration<String> aliases = ks.aliases();
+            while (aliases.hasMoreElements()) {
+                String alias = aliases.nextElement();
+                if (!ks.isKeyEntry(alias)) {
+                    continue;
+                }
+                java.security.cert.Certificate rawCert = ks.getCertificate(alias);
+                if (!(rawCert instanceof X509Certificate cert)) {
+                    continue;
+                }
+                boolean[] keyUsage = cert.getKeyUsage();
+                boolean hasNonRepudiation = keyUsage != null && keyUsage.length > 1 && keyUsage[1];
+                String subjectDn = cert.getSubjectX500Principal() != null ? cert.getSubjectX500Principal().getName()
+                        : "";
+                if (hasNonRepudiation || FIR_SUBJECT_PATTERN.matcher(subjectDn).matches()) {
+                    verifyCertificateValidity(cert);
+                    this.cachedSigningCertificate = buildSigningCertificateInfo(cert);
+                    logger.debug("Cached Non-Repudiation certificate in RAM for current card session (alias={}).",
+                            alias);
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Could not cache Non-Repudiation certificate from auth session: {}", e.getMessage());
+        }
+    }
+
+    private static SigningCertificateInfo buildSigningCertificateInfo(X509Certificate cert) {
+        Map<String, String> meta = extractCertificateMetadata(cert);
+        String dni = meta.get("dni");
+        if (dni != null && dni.isBlank()) {
+            dni = null;
+        }
+        return new SigningCertificateInfo(
+                encodeCertificateToPem(cert),
+                dni,
+                meta.get("certificateSerialNumber"));
     }
 
     private void verifyCertificateValidity(X509Certificate cert) throws CryptoOperationException {
@@ -390,17 +575,16 @@ public class CryptoService {
         } catch (CertificateExpiredException e) {
             throw new CryptoOperationException(
                     ErrorCode.CERTIFICATE_EXPIRED,
-                    "Los certificados digitales de su DNIe han expirado (" + cert.getNotAfter() + "). Renuévelos en RENIEC.",
+                    "Los certificados digitales de su DNIe han expirado (" + cert.getNotAfter()
+                            + "). Renuévelos en RENIEC.",
                     null,
-                    e
-            );
+                    e);
         } catch (CertificateNotYetValidException e) {
             throw new CryptoOperationException(
                     ErrorCode.CERTIFICATE_EXPIRED,
                     "El certificado digital del DNIe aún no entra en vigencia.",
                     null,
-                    e
-            );
+                    e);
         }
     }
 
@@ -465,10 +649,14 @@ public class CryptoService {
             String org = firstRdnString(subject, BCStyle.O);
             String country = firstRdnString(subject, BCStyle.C);
 
-            if (!cn.isEmpty()) parts.add("CN=" + cn);
-            if (!sn.isEmpty()) parts.add("SERIALNUMBER=" + sn);
-            if (!org.isEmpty()) parts.add("O=" + org);
-            if (!country.isEmpty()) parts.add("C=" + country);
+            if (!cn.isEmpty())
+                parts.add("CN=" + cn);
+            if (!sn.isEmpty())
+                parts.add("SERIALNUMBER=" + sn);
+            if (!org.isEmpty())
+                parts.add("O=" + org);
+            if (!country.isEmpty())
+                parts.add("C=" + country);
 
             if (!parts.isEmpty()) {
                 return String.join(", ", parts);
