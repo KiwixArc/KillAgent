@@ -125,8 +125,7 @@ public class KillAgentApplication {
             long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
             logger.info("KILLAgent v{} daemon operational in {} ms (Target SLA: < 500 ms).",
                     AgentVersion.getVersion(), elapsedMs);
-            System.out.println("[KILLAgent v" + AgentVersion.getVersion() + "] En ejecución en la bandeja del sistema (System Tray).");
-            System.out.println("[KILLAgent] Para detener: presione Ctrl+C, escriba 'q' y Enter, o clic derecho en el icono -> Salir.");
+            System.out.println("[KILLAgent v" + AgentVersion.getVersion() + "] Activo en la bandeja del sistema (salir: 'q' o icono -> Salir).");
         } catch (Throwable fatal) {
             logger.error("Fatal error during KILLAgent startup: {}", fatal.getMessage(), fatal);
             shutdown();

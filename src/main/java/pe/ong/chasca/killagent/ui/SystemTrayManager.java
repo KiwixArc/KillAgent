@@ -98,12 +98,13 @@ public class SystemTrayManager implements HardwareListener {
             PopupMenu popup = createPopupMenu();
 
             Image initialImage = AssetManager.getTrayIcon(determineCurrentState());
-            trayIcon = new TrayIcon(initialImage, "KILLAgent — Ch'aska Zero Trust Anchor", popup);
+            trayIcon = new TrayIcon(initialImage, "KILLAgent v" + AgentVersion.getVersion() + " — Ch'aska", popup);
             trayIcon.setImageAutoSize(true);
             trayIcon.addActionListener(e -> openDiagnostics());
 
             tray.add(trayIcon);
             updateStatusDisplay();
+            StartupToastBanner.showAsync(AgentVersion.getVersion(), readerManager.getStatus().cardPresent());
             logger.info("Windows SystemTray icon registered.");
         } catch (Exception e) {
             logger.error("Failed to initialize SystemTray: {}", e.getMessage(), e);
@@ -145,19 +146,19 @@ public class SystemTrayManager implements HardwareListener {
         popup.addSeparator();
 
         // 2. Open Diagnostics Panel
-        MenuItem diagItem = new MenuItem("Abrir Panel de Diagnóstico");
+        MenuItem diagItem = new MenuItem("Diagnóstico");
         diagItem.addActionListener(e -> openDiagnostics());
         popup.add(diagItem);
 
         // 3. Check Updates
-        updateMenuItem = new MenuItem("Buscar Actualizaciones...");
+        updateMenuItem = new MenuItem("Actualizaciones");
         updateMenuItem.addActionListener(e -> checkUpdatesInteractive());
         popup.add(updateMenuItem);
 
         // 4. Windows Auto-Start Checkbox
         if (WindowsStartupManager.isSupported()) {
             autoStartItem = new CheckboxMenuItem(
-                    "Iniciar automáticamente con Windows",
+                    "Iniciar con Windows",
                     WindowsStartupManager.isAutoStartEnabled()
             );
             autoStartItem.addItemListener(e -> {
@@ -182,7 +183,7 @@ public class SystemTrayManager implements HardwareListener {
         popup.addSeparator();
 
         // 5. Restart WebSocket Server
-        MenuItem restartItem = new MenuItem("Reiniciar Conexión WebSocket");
+        MenuItem restartItem = new MenuItem("Reiniciar agente");
         restartItem.addActionListener(e -> {
             if (restartServerAction != null) {
                 new Thread(restartServerAction, "killagent-ws-restart").start();
@@ -300,13 +301,13 @@ public class SystemTrayManager implements HardwareListener {
 
             String header;
             if (busySigning) {
-                header = "● Operación criptográfica en curso..." + maskedDniSuffix;
+                header = "● Firmando..." + maskedDniSuffix;
             } else if (!status.readerPresent()) {
-                header = "○ Sin lector de tarjetas conectado";
+                header = "○ Sin lector PC/SC";
             } else if (!status.cardPresent()) {
-                header = "◐ Lector listo — Inserte su DNIe";
+                header = "◐ Inserte su DNIe";
             } else {
-                header = "● DNIe Activo (" + status.cardType() + ")" + maskedDniSuffix;
+                header = "● DNIe activo (" + status.cardType() + ")" + maskedDniSuffix;
             }
 
             if (statusHeaderItem != null) {
@@ -357,8 +358,8 @@ public class SystemTrayManager implements HardwareListener {
         updateStatusDisplay();
         if (config.showBalloonNotifications() && trayIcon != null) {
             SwingUtilities.invokeLater(() -> trayIcon.displayMessage(
-                    "DNIe Detectado",
-                    "Tarjeta inteligente reconocida en " + readerName + ". Lista para operar.",
+                    "DNIe listo",
+                    "Tarjeta reconocida en " + truncate(readerName, 36),
                     TrayIcon.MessageType.INFO
             ));
         }
@@ -371,8 +372,8 @@ public class SystemTrayManager implements HardwareListener {
         updateStatusDisplay();
         if (config.showBalloonNotifications() && trayIcon != null) {
             SwingUtilities.invokeLater(() -> trayIcon.displayMessage(
-                    "DNIe Retirado — Kill-Switch Activo",
-                    "Sesión criptográfica local y web invalidada inmediatamente.",
+                    "DNIe retirado",
+                    "Sesión cerrada por seguridad.",
                     TrayIcon.MessageType.WARNING
             ));
         }
@@ -391,14 +392,14 @@ public class SystemTrayManager implements HardwareListener {
                             ? readerName
                             : "Dispositivo PC/SC";
                     trayIcon.displayMessage(
-                            "Lector Conectado",
-                            "Lector Conectado: " + displayReader,
+                            "Lector conectado",
+                            truncate(displayReader, 40),
                             TrayIcon.MessageType.INFO
                     );
                 } else {
                     trayIcon.displayMessage(
-                            "Lector Desconectado",
-                            "Lector de tarjetas desconectado",
+                            "Lector desconectado",
+                            "Conecte su lector PC/SC.",
                             TrayIcon.MessageType.WARNING
                     );
                 }
