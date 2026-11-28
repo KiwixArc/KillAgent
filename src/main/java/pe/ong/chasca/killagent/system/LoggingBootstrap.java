@@ -7,7 +7,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
 /**
- * Configures SLF4J Simple logging properties before the first Logger is initialized.
+ * Configures SLF4J Simple logging properties before the first Logger is
+ * initialized.
  * When launched as a packaged GUI desktop app (no attached console) or when
  * {@code KILLAGENT_LOG_TO_FILE=true}, logs are rotated and written to
  * {@code %LOCALAPPDATA%\Chaska\KILLAgent\logs\killagent.log}.
@@ -26,7 +27,10 @@ public final class LoggingBootstrap {
         setPropertyIfAbsent("org.slf4j.simpleLogger.levelInBrackets", "true");
         setPropertyIfAbsent("org.slf4j.simpleLogger.defaultLogLevel", "info");
 
-        boolean forceFile = "true".equalsIgnoreCase(System.getenv("KILLAGENT_LOG_TO_FILE"));
+        boolean forceFile = "true".equalsIgnoreCase(System.getenv("KILLAGENT_LOG_TO_FILE"))
+                || "true".equalsIgnoreCase(System.getProperty("KILLAGENT_LOG_TO_FILE"))
+                || "true".equalsIgnoreCase(System.getenv("KILLAGENT_FORCE_FILE_LOG"))
+                || "true".equalsIgnoreCase(System.getProperty("KILLAGENT_FORCE_FILE_LOG"));
         boolean noConsole = System.console() == null;
 
         if ((forceFile || noConsole) && System.getProperty("org.slf4j.simpleLogger.logFile") == null) {

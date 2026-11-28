@@ -18,7 +18,11 @@ import pe.ong.chasca.killagent.testsupport.TestSoftTokenPkcs11Bridge;
 import pe.ong.chasca.killagent.ui.CardWaitProvider;
 import pe.ong.chasca.killagent.ui.PinPromptProvider;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
@@ -268,6 +272,75 @@ class KillAgentWebSocketIntegrationTest {
         attackerClient.connectBlocking(3, TimeUnit.SECONDS);
         assertTrue(closedLatch.await(3, TimeUnit.SECONDS), "Unauthorized connection must be closed immediately");
         assertTrue(messages.isEmpty(), "Attacker must never receive CONNECTION_ESTABLISHED");
+    }
+
+    @Test
+    void testRawHttpUpgradeRejectsTrailingSlashLeadingTrailingSpacesAndDuplicateOrigin() throws Exception {
+        String trailingSlashStatus = sendRawUpgradeAndReadStatusLine("Origin: https://chaska.ong.pe/\r\n");
+        assertTrue(
+                trailingSlashStatus == null || !trailingSlashStatus.contains("101"),
+                "Trailing slash Origin must not receive 101 Switching Protocols, got: " + trailingSlashStatus
+        );
+
+        String trailingSpaceStatus = sendRawUpgradeAndReadStatusLine("Origin: https://chaska.ong.pe \r\n");
+        assertTrue(
+                trailingSpaceStatus == null || !trailingSpaceStatus.contains("101"),
+                "Trailing space Origin must not receive 101 Switching Protocols, got: " + trailingSpaceStatus
+        );
+
+        String doubleLeadingSpaceStatus = sendRawUpgradeAndReadStatusLine("Origin:  https://chaska.ong.pe\r\n");
+        assertTrue(
+                doubleLeadingSpaceStatus == null || !doubleLeadingSpaceStatus.contains("101"),
+                "Double leading space Origin must not receive 101 Switching Protocols, got: " + doubleLeadingSpaceStatus
+        );
+
+        String malformedHeaderNameStatus = sendRawUpgradeAndReadStatusLine("Origin : https://chaska.ong.pe\r\n");
+        assertTrue(
+                malformedHeaderNameStatus == null || !malformedHeaderNameStatus.contains("101"),
+                "Whitespace before colon in Origin header name must not receive 101, got: " + malformedHeaderNameStatus
+        );
+
+        String duplicateOriginStatus = sendRawUpgradeAndReadStatusLine(
+                "Origin: https://chaska.ong.pe\r\n",
+                "Origin: https://chaska.ong.pe\r\n"
+        );
+        assertTrue(
+                duplicateOriginStatus == null || !duplicateOriginStatus.contains("101"),
+                "Duplicate Origin headers must not receive 101 Switching Protocols, got: " + duplicateOriginStatus
+        );
+
+        String validStatus = sendRawUpgradeAndReadStatusLine("Origin: https://chaska.ong.pe\r\n");
+        assertNotNull(validStatus, "Valid canonical Origin must return an HTTP status line");
+        assertTrue(
+                validStatus.startsWith("HTTP/1.1 101"),
+                "Valid canonical Origin must succeed with 101 Switching Protocols, got: " + validStatus
+        );
+    }
+
+    private String sendRawUpgradeAndReadStatusLine(String... originHeaderLines) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", testPort)) {
+            socket.setSoTimeout(3000);
+            StringBuilder request = new StringBuilder();
+            request.append("GET / HTTP/1.1\r\n");
+            request.append("Host: 127.0.0.1:").append(testPort).append("\r\n");
+            request.append("Upgrade: websocket\r\n");
+            request.append("Connection: Upgrade\r\n");
+            request.append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+            request.append("Sec-WebSocket-Version: 13\r\n");
+            for (String headerLine : originHeaderLines) {
+                request.append(headerLine);
+            }
+            request.append("\r\n");
+
+            OutputStream out = socket.getOutputStream();
+            out.write(request.toString().getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1)
+            );
+            return reader.readLine();
+        }
     }
 
     @Test

@@ -27,6 +27,7 @@ import pe.ong.chasca.killagent.security.LoopbackSslContextFactory;
 import pe.ong.chasca.killagent.security.OriginValidator;
 import pe.ong.chasca.killagent.security.SigningIntentPayload;
 import pe.ong.chasca.killagent.security.SigningIntentVerifier;
+import pe.ong.chasca.killagent.security.StrictHandshakeDraft6455;
 import pe.ong.chasca.killagent.server.dto.*;
 import pe.ong.chasca.killagent.ui.CardWaitProvider;
 import pe.ong.chasca.killagent.ui.PinPromptProvider;
@@ -36,6 +37,7 @@ import pe.ong.chasca.killagent.ui.SystemTrayManager;
 
 import javax.net.ssl.SSLContext;
 import java.net.InetSocketAddress;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -127,7 +129,7 @@ public class KillAgentWebSocketServer extends WebSocketServer implements Hardwar
             PinPromptProvider pinPromptProvider,
             CardWaitProvider cardWaitProvider
     ) {
-        super(validateAndCreateLoopbackAddress(config));
+        super(validateAndCreateLoopbackAddress(config), Collections.singletonList(new StrictHandshakeDraft6455()));
         this.config = config;
         this.cardReaderManager = cardReaderManager;
         this.cryptoService = cryptoService;

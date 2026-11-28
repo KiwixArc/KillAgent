@@ -8,6 +8,7 @@ import pe.ong.chasca.killagent.config.ConfigurationLoader;
 import javax.net.ssl.SSLContext;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -80,6 +81,93 @@ class SecurityInvariantsTest {
         assertFalse(validator.isAllowed("https://pages.dev"));
         assertFalse(validator.isAllowed("https://chaska-webapp.pages.dev.evil.com"));
         assertFalse(validator.isAllowed("https://evil.com"));
+    }
+
+    @Test
+    void testOriginValidatorRejectsAll25CswshAndNonCanonicalSyntaxVariants() {
+        AgentConfig config = new AgentConfig(
+                "production",
+                3000,
+                "127.0.0.1",
+                false,
+                "./keystore/loopback.p12",
+                "changeit",
+                Set.of("https://chaska.lat", "http://localhost:5173", "http://127.0.0.1:5173"),
+                "bit4ipki.dll",
+                "idplug-pkcs11.dll",
+                "auto",
+                true
+        );
+        OriginValidator validator = new OriginValidator(config);
+
+        // Canonical allowed origin
+        assertTrue(validator.isAllowed("https://chaska.lat"));
+        assertTrue(validator.isAllowed("HTTPS://CHASKA.LAT:443"));
+
+        // ORIG-01: null
+        assertFalse(validator.isAllowed(null), "ORIG-01 null must be rejected");
+
+        // ORIG-02..ORIG-25 + non-canonical whitespace/port syntax variants
+        List<String> rejectedOrigins = List.of(
+                "",                                      // ORIG-02: empty string
+                "null",                                  // ORIG-03: opaque 'null' origin
+                "http://chaska.lat",                     // ORIG-04: scheme downgrade
+                "https://chaska.lat.evil.test",          // ORIG-05: suffix spoofing
+                "https://evilchaska.lat",                // ORIG-06: prefix spoofing
+                "https://chaska.lat:8443",               // ORIG-07: unauthorized port 8443
+                "https://chaska.lat/",                   // ORIG-08: trailing slash
+                "https://chaska.lat/app",                // ORIG-09: non-empty path
+                "https://attacker@chaska.lat",           // ORIG-10: userinfo
+                "https://chaska.lat ",                   // ORIG-11: trailing space
+                " https://chaska.lat",                   // ORIG-12: leading space
+                "file://",                               // ORIG-13: file scheme
+                "chrome-extension://abcdefghijklmnop",   // ORIG-14: extension scheme
+                "javascript:alert(1)",                   // ORIG-15: javascript pseudo-scheme
+                "data:text/html,<h1>x</h1>",             // ORIG-16: data URI
+                "https://127.0.0.1:5173",                // ORIG-17: HTTPS scheme mismatch on loopback
+                "http://127.0.0.1.evil.test:5173",       // ORIG-18: IP-prefix domain spoofing
+                "https://xn--chaska-1wa.lat",            // ORIG-19: punycode homograph
+                "HTTPS://CHASKA.LAT.EVIL.TEST",          // ORIG-20: uppercase + suffix spoofing
+                "wss://chaska.lat",                      // ORIG-21: non-HTTP(S) wss scheme
+                "*",                                     // ORIG-22: literal wildcard header
+                "http://[::1]:5173",                     // ORIG-23: IPv6 loopback not in allowlist
+                "https://chaska.lat?query=1",            // ORIG-24: query string
+                "https://chaska.lat#fragment",           // ORIG-25: fragment
+                "\thttps://chaska.lat",                  // leading tab whitespace
+                "https://chaska.lat:",                   // empty port delimiter
+                "https://chaska.lat:0443"                // leading-zero port
+        );
+
+        for (String candidate : rejectedOrigins) {
+            assertFalse(
+                    validator.isAllowed(candidate),
+                    "CSWSH / non-canonical origin must be rejected: [" + candidate + "]"
+            );
+        }
+
+        // Verify dev wildcard '*' still enforces strict RFC 6454 parsing BEFORE allowing
+        AgentConfig devWildcardConfig = new AgentConfig(
+                "development",
+                3000,
+                "127.0.0.1",
+                false,
+                "./keystore/loopback.p12",
+                "changeit",
+                Set.of("*"),
+                "bit4ipki.dll",
+                "idplug-pkcs11.dll",
+                "auto",
+                true
+        );
+        OriginValidator devWildcardValidator = new OriginValidator(devWildcardConfig);
+        assertTrue(devWildcardValidator.isAllowed("https://chaska.lat"));
+        assertFalse(devWildcardValidator.isAllowed(" https://chaska.lat"));
+        assertFalse(devWildcardValidator.isAllowed("https://chaska.lat/"));
+        assertFalse(devWildcardValidator.isAllowed("null"));
+        assertFalse(devWildcardValidator.isAllowed("\thttps://chaska.lat"));
+        assertFalse(devWildcardValidator.isAllowed("https://chaska.lat:"));
+        assertFalse(devWildcardValidator.isAllowed("https://chaska.lat:0443"));
+        assertFalse(devWildcardValidator.isAllowed("wss://chaska.lat"));
     }
 
     @Test
