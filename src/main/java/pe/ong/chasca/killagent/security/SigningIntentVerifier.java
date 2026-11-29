@@ -39,9 +39,38 @@ public final class SigningIntentVerifier {
     }
 
     public SigningIntentVerifier(String backendIntentPublicKey, Clock clock) {
-        this.backendIntentPublicKey = backendIntentPublicKey != null ? backendIntentPublicKey.trim() : "";
+        this.backendIntentPublicKey = normalizePublicKeyBase64(backendIntentPublicKey);
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.objectMapper = new ObjectMapper();
+    }
+
+    public String getConfiguredPublicKeyBase64() {
+        return backendIntentPublicKey;
+    }
+
+    private static String normalizePublicKeyBase64(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() >= 2 && ((trimmed.startsWith("\"") && trimmed.endsWith("\""))
+                || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        return trimmed
+                .replace("\\r", "")
+                .replace("\\n", "")
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s+", "");
+    }
+
+    private static byte[] decodeBase64Flexible(String value) {
+        try {
+            return Base64.getDecoder().decode(value);
+        } catch (IllegalArgumentException ignored) {
+            return Base64.getUrlDecoder().decode(value);
+        }
     }
 
     /**
@@ -120,7 +149,7 @@ public final class SigningIntentVerifier {
 
     private void verifyEd25519Signature(String payloadBase64Url, String signatureBase64Url) {
         try {
-            byte[] keyBytes = Base64.getDecoder().decode(backendIntentPublicKey);
+            byte[] keyBytes = decodeBase64Flexible(backendIntentPublicKey);
             byte[] sigBytes = Base64.getUrlDecoder().decode(signatureBase64Url.trim());
 
             KeyFactory kf = KeyFactory.getInstance(EXPECTED_ALGORITHM);

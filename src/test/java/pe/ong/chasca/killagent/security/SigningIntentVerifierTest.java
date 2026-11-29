@@ -220,6 +220,46 @@ class SigningIntentVerifierTest {
                 ));
     }
 
+    @Test
+    void testAcceptsQuotedAndPemWrappedBackendPublicKey() throws Exception {
+        KeyPair kp = generateEd25519KeyPair();
+        String rawPubB64 = Base64.getEncoder().encodeToString(kp.getPublic().getEncoded());
+        Instant fixedNow = Instant.parse("2026-11-25T20:00:00Z");
+
+        String quotedPub = "\"" + rawPubB64 + "\"";
+        String pemPub = "'-----BEGIN PUBLIC KEY-----\\n" + rawPubB64 + "\\n-----END PUBLIC KEY-----'";
+
+        SigningIntentVerifier quotedVerifier = new SigningIntentVerifier(quotedPub, Clock.fixed(fixedNow, ZoneOffset.UTC));
+        SigningIntentVerifier pemVerifier = new SigningIntentVerifier(pemPub, Clock.fixed(fixedNow, ZoneOffset.UTC));
+        assertEquals(rawPubB64, quotedVerifier.getConfiguredPublicKeyBase64());
+        assertEquals(rawPubB64, pemVerifier.getConfiguredPublicKeyBase64());
+
+        SigningIntentPayload authPayload = new SigningIntentPayload(
+                "intent-pem-1",
+                SigningIntentVerifier.OPERATION_SIGN_AUTH_CHALLENGE,
+                null,
+                "nonce-pem-123",
+                "Autenticacion Zero Trust",
+                "AUTHENTICATION",
+                "71234567",
+                "2026-11-25T20:05:00Z"
+        );
+        SignedIntentEnvelope envelope = signPayload(authPayload, kp.getPrivate(), "kid-1");
+
+        assertNotNull(quotedVerifier.verifyAndConsume(
+                envelope,
+                SigningIntentVerifier.OPERATION_SIGN_AUTH_CHALLENGE,
+                "nonce-pem-123",
+                null
+        ));
+        assertNotNull(pemVerifier.verifyAndConsume(
+                envelope,
+                SigningIntentVerifier.OPERATION_SIGN_AUTH_CHALLENGE,
+                "nonce-pem-123",
+                null
+        ));
+    }
+
     private static KeyPair generateEd25519KeyPair() throws Exception {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("Ed25519");
         return kpg.generateKeyPair();

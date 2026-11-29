@@ -378,8 +378,14 @@ public class KillAgentWebSocketServer extends WebSocketServer implements Hardwar
                         null
                 );
             } catch (SigningIntentVerifier.InvalidSigningIntentException ex) {
-                logger.warn("Rejected SIGN_AUTH_CHALLENGE due to invalid signingIntent (requestId={}): {}",
-                        requestId, ex.getMessage());
+                String keyId = request.signingIntent() != null ? request.signingIntent().keyId() : "null";
+                logger.warn(
+                        "Rejected SIGN_AUTH_CHALLENGE due to invalid signingIntent (requestId={}, envelopeKeyId={}, configuredPubKey={}): {}",
+                        requestId,
+                        keyId,
+                        signingIntentVerifier.getConfiguredPublicKeyBase64(),
+                        ex.getMessage()
+                );
                 sendJson(conn, new ErrorMessage(requestId, ErrorCode.INVALID_SIGNING_INTENT, ex.getMessage()));
                 return;
             }
@@ -503,8 +509,14 @@ public class KillAgentWebSocketServer extends WebSocketServer implements Hardwar
                         request.slotId()
                 );
             } catch (SigningIntentVerifier.InvalidSigningIntentException ex) {
-                logger.warn("Rejected SIGN_DOCUMENT_DIGEST due to invalid signingIntent (requestId={}): {}",
-                        requestId, ex.getMessage());
+                String keyId = request.signingIntent() != null ? request.signingIntent().keyId() : "null";
+                logger.warn(
+                        "Rejected SIGN_DOCUMENT_DIGEST due to invalid signingIntent (requestId={}, envelopeKeyId={}, configuredPubKey={}): {}",
+                        requestId,
+                        keyId,
+                        signingIntentVerifier.getConfiguredPublicKeyBase64(),
+                        ex.getMessage()
+                );
                 sendJson(conn, new ErrorMessage(requestId, ErrorCode.INVALID_SIGNING_INTENT, ex.getMessage()));
                 return;
             }
