@@ -30,6 +30,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Date;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -48,12 +49,25 @@ public final class TestSoftTokenPkcs11Bridge extends Pkcs11Bridge {
     }
 
     private final AtomicInteger remainingAttempts = new AtomicInteger(MAX_PIN_ATTEMPTS);
-    private final KeyStore keyStore;
+    private final boolean separateSlots;
+    private final KeyStore combinedKeyStore;
+    private final KeyStore authOnlyKeyStore;
+    private final KeyStore signOnlyKeyStore;
     private final X509Certificate authCertificate;
     private final X509Certificate signCertificate;
+    private final AtomicBoolean activeSessionOpen = new AtomicBoolean(false);
+    private final AtomicInteger authSessionOpenCount = new AtomicInteger(0);
+    private final AtomicInteger signSessionOpenCount = new AtomicInteger(0);
+    private final AtomicInteger closedSessionCount = new AtomicInteger(0);
+    private volatile boolean failSignatureSlotOpen = false;
 
     public TestSoftTokenPkcs11Bridge(AgentConfig config, String dni, String fullName) {
+        this(config, dni, fullName, false);
+    }
+
+    public TestSoftTokenPkcs11Bridge(AgentConfig config, String dni, String fullName, boolean separateSlots) {
         super(config);
+        this.separateSlots = separateSlots;
         try {
             KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA", "BC");
             kpg.initialize(2048, new SecureRandom());
@@ -71,10 +85,18 @@ public final class TestSoftTokenPkcs11Bridge extends Pkcs11Bridge {
             this.authCertificate = buildCert(authKp, subject, new KeyUsage(KeyUsage.digitalSignature));
             this.signCertificate = buildCert(signKp, subject, new KeyUsage(KeyUsage.nonRepudiation | KeyUsage.digitalSignature));
 
-            this.keyStore = KeyStore.getInstance("PKCS12");
-            this.keyStore.load(null, null);
-            this.keyStore.setKeyEntry("auth-slot0", authKp.getPrivate(), null, new Certificate[]{authCertificate});
-            this.keyStore.setKeyEntry("sign-slot0", signKp.getPrivate(), null, new Certificate[]{signCertificate});
+            this.combinedKeyStore = KeyStore.getInstance("PKCS12");
+            this.combinedKeyStore.load(null, null);
+            this.combinedKeyStore.setKeyEntry("auth-slot0", authKp.getPrivate(), null, new Certificate[]{authCertificate});
+            this.combinedKeyStore.setKeyEntry("sign-slot0", signKp.getPrivate(), null, new Certificate[]{signCertificate});
+
+            this.authOnlyKeyStore = KeyStore.getInstance("PKCS12");
+            this.authOnlyKeyStore.load(null, null);
+            this.authOnlyKeyStore.setKeyEntry("auth-slot0", authKp.getPrivate(), null, new Certificate[]{authCertificate});
+
+            this.signOnlyKeyStore = KeyStore.getInstance("PKCS12");
+            this.signOnlyKeyStore.load(null, null);
+            this.signOnlyKeyStore.setKeyEntry("sign-slot1", signKp.getPrivate(), null, new Certificate[]{signCertificate});
         } catch (Exception e) {
             throw new IllegalStateException("Failed to initialize test soft token bridge", e);
         }
@@ -119,6 +141,17 @@ public final class TestSoftTokenPkcs11Bridge extends Pkcs11Bridge {
             Integer fallbackAttempts,
             CertificatePurpose purpose
     ) throws CryptoOperationException {
+        if (activeSessionOpen.get()) {
+            throw new IllegalStateException("Concurrent PKCS#11 session opened before previous C_Logout!");
+        }
+        CertificatePurpose effectivePurpose = purpose != null ? purpose : CertificatePurpose.AUTHENTICATION;
+        if (effectivePurpose == CertificatePurpose.SIGNATURE && failSignatureSlotOpen) {
+            signSessionOpenCount.incrementAndGet();
+            throw new CryptoOperationException(
+                    ErrorCode.PKCS11_ERROR,
+                    "Simulated PKCS#11 error opening SIGNATURE slot 1"
+            );
+        }
         if (remainingAttempts.get() <= 0) {
             throw new CryptoOperationException(
                     ErrorCode.PIN_LOCKED,
@@ -142,7 +175,40 @@ public final class TestSoftTokenPkcs11Bridge extends Pkcs11Bridge {
             );
         }
         remainingAttempts.set(MAX_PIN_ATTEMPTS);
-        return new Pkcs11Session(null, keyStore, () -> {});
+        if (effectivePurpose == CertificatePurpose.SIGNATURE) {
+            signSessionOpenCount.incrementAndGet();
+        } else {
+            authSessionOpenCount.incrementAndGet();
+        }
+        activeSessionOpen.set(true);
+        KeyStore targetKs = !separateSlots
+                ? combinedKeyStore
+                : (effectivePurpose == CertificatePurpose.SIGNATURE ? signOnlyKeyStore : authOnlyKeyStore);
+        return new Pkcs11Session(null, targetKs, () -> {
+            if (activeSessionOpen.compareAndSet(true, false)) {
+                closedSessionCount.incrementAndGet();
+            }
+        });
+    }
+
+    public void setFailSignatureSlotOpen(boolean failSignatureSlotOpen) {
+        this.failSignatureSlotOpen = failSignatureSlotOpen;
+    }
+
+    public int getAuthSessionOpenCount() {
+        return authSessionOpenCount.get();
+    }
+
+    public int getSignSessionOpenCount() {
+        return signSessionOpenCount.get();
+    }
+
+    public int getClosedSessionCount() {
+        return closedSessionCount.get();
+    }
+
+    public boolean isActiveSessionOpen() {
+        return activeSessionOpen.get();
     }
 
     public void resetPinAttempts() {

@@ -224,6 +224,8 @@ public class CryptoService {
             File dllFile = resolvePkcs11DriverOrThrow();
             int nextEstimatedOnFailure = Math.max(0, hardwarePinAttemptEstimator.get() - 1);
 
+            final AuthChallengeResult authResult;
+            final String authenticatedDni;
             try (Pkcs11Bridge.Pkcs11Session session = pkcs11Bridge.openSession(
                     safePin.getPin(), dllFile, nextEstimatedOnFailure, CertificatePurpose.AUTHENTICATION)) {
                 hardwarePinAttemptEstimator.set(3); // Successful login resets retry counter on DNIe chip
@@ -246,12 +248,22 @@ public class CryptoService {
                 String pem = encodeCertificateToPem(cert);
                 Map<String, String> meta = extractCertificateMetadata(cert);
                 enrichWithHardwareMetadata(meta);
-                cardReaderManager.updateDetectedCardholderIdentity(meta.get("dni"), meta.get("fullName"));
-                tryCacheNonRepudiationCertificate(ks);
+                authenticatedDni = meta.get("dni");
+                cardReaderManager.updateDetectedCardholderIdentity(authenticatedDni, meta.get("fullName"));
+
+                SigningCertificateInfo existingCached = this.cachedSigningCertificate;
+                if (existingCached != null
+                        && authenticatedDni != null && !authenticatedDni.isBlank()
+                        && existingCached.certificateDni() != null && !existingCached.certificateDni().isBlank()
+                        && !authenticatedDni.trim().equals(existingCached.certificateDni().trim())) {
+                    this.cachedSigningCertificate = null;
+                }
+
+                tryCacheNonRepudiationCertificate(ks, authenticatedDni);
 
                 logger.info("Authentication challenge signed via physical DNIe (alias={}, reader={}, serial={})",
                         authAlias, meta.get("readerName"), meta.get("certificateSerialNumber"));
-                return new AuthChallengeResult(nonce.trim(), signedB64, pem, meta);
+                authResult = new AuthChallengeResult(nonce.trim(), signedB64, pem, meta);
             } catch (CryptoOperationException coe) {
                 if (coe.getErrorCode() == ErrorCode.PIN_INCORRECT) {
                     hardwarePinAttemptEstimator.set(nextEstimatedOnFailure);
@@ -262,6 +274,15 @@ public class CryptoService {
             } catch (Exception e) {
                 throw CryptoOperationException.fromPkcs11Exception(e, null);
             }
+
+            // On dual-slot tokens (e.g. RENIEC DNIe 3.0 / idplug-pkcs11.dll where AUT is on slot 0, FIR is on
+            // slot 1, and unauthenticated KeyStore.load(null, null) is blocked), preload FIR into RAM cache now
+            // that the AUTHENTICATION session has closed (C_Logout) and safePin is proven valid (retry counter = 3).
+            if (this.cachedSigningCertificate == null) {
+                preloadSigningCertificateFromSignatureSlot(safePin.getPin(), dllFile, authenticatedDni);
+            }
+
+            return authResult;
         } finally {
             if (rawPin != null) {
                 Arrays.fill(rawPin, '\0');
@@ -528,33 +549,99 @@ public class CryptoService {
                 "El DNIe insertado no contiene un certificado activo habilitado para " + missingType + ".");
     }
 
-    private void tryCacheNonRepudiationCertificate(KeyStore ks) {
+    private void preloadSigningCertificateFromSignatureSlot(char[] pin, File dllFile, String expectedDni) {
         try {
+            HardwareStatus currentStatus = cardReaderManager != null ? cardReaderManager.getStatus() : null;
+            if (currentStatus != null && (!currentStatus.readerPresent() || !currentStatus.cardPresent())) {
+                return;
+            }
+            try (Pkcs11Bridge.Pkcs11Session signSession = pkcs11Bridge.openSession(
+                    pin, dllFile, 3, CertificatePurpose.SIGNATURE)) {
+                tryCacheNonRepudiationCertificate(signSession.keyStore(), expectedDni);
+            }
+        } catch (Exception e) {
+            logger.debug("Best-effort Non-Repudiation (FIR) certificate preload from SIGNATURE slot skipped: {}",
+                    e.getMessage());
+        }
+    }
+
+    boolean tryCacheNonRepudiationCertificate(KeyStore ks, String expectedDni) {
+        if (ks == null) {
+            return false;
+        }
+        try {
+            X509Certificate bestCert = null;
+            String bestAlias = null;
+            int bestPriority = 0;
+
             Enumeration<String> aliases = ks.aliases();
             while (aliases.hasMoreElements()) {
                 String alias = aliases.nextElement();
-                if (!ks.isKeyEntry(alias)) {
-                    continue;
-                }
                 java.security.cert.Certificate rawCert = ks.getCertificate(alias);
                 if (!(rawCert instanceof X509Certificate cert)) {
+                    continue;
+                }
+                if (cert.getBasicConstraints() >= 0) {
                     continue;
                 }
                 boolean[] keyUsage = cert.getKeyUsage();
                 boolean hasNonRepudiation = keyUsage != null && keyUsage.length > 1 && keyUsage[1];
                 String subjectDn = cert.getSubjectX500Principal() != null ? cert.getSubjectX500Principal().getName()
                         : "";
-                if (hasNonRepudiation || FIR_SUBJECT_PATTERN.matcher(subjectDn).matches()) {
+                boolean matchesFirSubject = FIR_SUBJECT_PATTERN.matcher(subjectDn).matches();
+                if (!hasNonRepudiation && !matchesFirSubject) {
+                    continue;
+                }
+
+                try {
                     verifyCertificateValidity(cert);
-                    this.cachedSigningCertificate = buildSigningCertificateInfo(cert);
-                    logger.debug("Cached Non-Repudiation certificate in RAM for current card session (alias={}).",
-                            alias);
-                    return;
+                } catch (CryptoOperationException invalidCertEx) {
+                    logger.debug("Skipping invalid/expired Non-Repudiation certificate candidate (alias={}): {}",
+                            alias, invalidCertEx.getMessage());
+                    continue;
+                }
+
+                SigningCertificateInfo candidateInfo = buildSigningCertificateInfo(cert);
+                if (expectedDni != null && !expectedDni.isBlank()
+                        && candidateInfo.certificateDni() != null && !candidateInfo.certificateDni().isBlank()
+                        && !expectedDni.trim().equals(candidateInfo.certificateDni().trim())) {
+                    logger.warn(
+                            "Skipping Non-Repudiation certificate candidate (alias={}) due to DNI mismatch (expected={}, actual={}).",
+                            alias, expectedDni, candidateInfo.certificateDni());
+                    continue;
+                }
+
+                boolean keyEntry = false;
+                try {
+                    keyEntry = ks.isKeyEntry(alias);
+                } catch (Exception ignored) {
+                }
+
+                // Prioritize isKeyEntry over isCertificateEntry, and explicit nonRepudiation bit over FIR subject pattern
+                int priority = (keyEntry ? 2 : 0) + (hasNonRepudiation ? 2 : 1);
+                if (priority > bestPriority) {
+                    bestPriority = priority;
+                    bestCert = cert;
+                    bestAlias = alias;
                 }
             }
+
+            if (bestCert != null) {
+                HardwareStatus currentStatus = cardReaderManager != null ? cardReaderManager.getStatus() : null;
+                if (currentStatus != null && (!currentStatus.readerPresent() || !currentStatus.cardPresent())) {
+                    this.cachedSigningCertificate = null;
+                    return false;
+                }
+                SigningCertificateInfo info = buildSigningCertificateInfo(bestCert);
+                this.cachedSigningCertificate = info;
+                logger.info("Cached Non-Repudiation (FIR) certificate in RAM for current card session (alias={}, serial={}).",
+                        bestAlias, info.certificateSerialNumber());
+                return true;
+            }
         } catch (Exception e) {
-            logger.debug("Could not cache Non-Repudiation certificate from auth session: {}", e.getMessage());
+            logger.debug("Could not cache Non-Repudiation certificate from PKCS#11 KeyStore: {}", e.getMessage());
         }
+        return false;
     }
 
     private static SigningCertificateInfo buildSigningCertificateInfo(X509Certificate cert) {

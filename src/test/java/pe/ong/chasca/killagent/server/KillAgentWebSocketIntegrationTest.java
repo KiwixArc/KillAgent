@@ -8,6 +8,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import pe.ong.chasca.killagent.config.AgentConfig;
+import pe.ong.chasca.killagent.config.AgentVersion;
 import pe.ong.chasca.killagent.crypto.CryptoService;
 import pe.ong.chasca.killagent.hardware.CardReaderManager;
 import pe.ong.chasca.killagent.security.SigningIntentPayload;
@@ -96,7 +97,7 @@ class KillAgentWebSocketIntegrationTest {
         hardwareProbe = new MutableTestHardwareProbe(true);
         readerManager = new CardReaderManager(config, hardwareProbe);
         readerManager.probeOnce(false);
-        TestSoftTokenPkcs11Bridge pkcs11Bridge = new TestSoftTokenPkcs11Bridge(config, "71234567", "JUAN PEREZ GARCIA");
+        TestSoftTokenPkcs11Bridge pkcs11Bridge = new TestSoftTokenPkcs11Bridge(config, "71234567", "JUAN PEREZ GARCIA", true);
         CryptoService cryptoService = new CryptoService(config, readerManager, pkcs11Bridge);
 
         scriptedPinResponse = new AtomicReference<>(
@@ -357,6 +358,8 @@ class KillAgentWebSocketIntegrationTest {
             assertNotNull(welcomeRaw);
             JsonNode welcome = mapper.readTree(welcomeRaw);
             assertEquals("CONNECTION_ESTABLISHED", welcome.get("type").asText());
+            assertEquals("1.0.6", AgentVersion.getVersion());
+            assertEquals("1.0.6", welcome.get("version").asText());
             assertTrue(welcome.get("wsConnectionId").asText().startsWith("ws-killagent-"));
             assertTrue(welcome.get("hardwareStatus").get("cardPresent").asBoolean());
 

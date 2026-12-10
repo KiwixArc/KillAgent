@@ -1,6 +1,7 @@
 package pe.ong.chasca.killagent.crypto;
 
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.KeyUsage;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
@@ -35,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CryptoServicePadesAndAuthTest {
 
+    private AgentConfig config;
     private MutableTestHardwareProbe hardwareProbe;
     private CardReaderManager readerManager;
     private TestSoftTokenPkcs11Bridge pkcs11Bridge;
@@ -42,7 +44,7 @@ class CryptoServicePadesAndAuthTest {
 
     @BeforeEach
     void setUp() {
-        AgentConfig config = new AgentConfig(
+        config = new AgentConfig(
                 "development",
                 3000,
                 "127.0.0.1",
@@ -197,21 +199,219 @@ class CryptoServicePadesAndAuthTest {
         assertEquals("fir-label-slot1", cryptoService.selectCertificateAlias(firSubjectKs, CertificatePurpose.SIGNATURE));
     }
 
+    @Test
+    void testSignAuthChallengePreloadsSigningCertificateFromSeparateSignatureSlotAndReturnsWithoutPin() throws Exception {
+        TestSoftTokenPkcs11Bridge dualSlotBridge = new TestSoftTokenPkcs11Bridge(
+                config,
+                "71234567",
+                "JUAN PEREZ GARCIA",
+                true
+        );
+        CryptoService dualSlotCrypto = new CryptoService(config, readerManager, dualSlotBridge);
+
+        // Before authentication, unauthenticated lookup on DNIe 3.0 (idplug-pkcs11.dll) cannot read FIR without PIN
+        CryptoService.SigningCertificateInfo beforeAuth = dualSlotCrypto.getSigningCertificateWithoutPin();
+        assertNull(beforeAuth.certificatePem(), "Before auth, FIR certificate is not yet cached when unauthenticated lookup is blocked");
+        assertEquals(0, dualSlotBridge.getAuthSessionOpenCount());
+        assertEquals(0, dualSlotBridge.getSignSessionOpenCount());
+
+        String nonceHex = "a4f891e204b7c9103f8a12d4e567890123456789abcdef0123456789abcdef01";
+        char[] pin = new char[]{'1', '2', '3', '4', '5', '6'};
+        AuthChallengeResult authResult = dualSlotCrypto.signAuthChallenge(pin, nonceHex);
+
+        // 1. PIN must be deterministically wiped
+        for (char c : pin) {
+            assertEquals('\0', c, "PIN array must be zeroed after dual-slot auth + FIR preload");
+        }
+
+        // 2. Both AUTHENTICATION (slot 0) and SIGNATURE (slot 1) sessions opened sequentially and closed via C_Logout
+        assertEquals(1, dualSlotBridge.getAuthSessionOpenCount(), "Must open AUTHENTICATION slot once");
+        assertEquals(1, dualSlotBridge.getSignSessionOpenCount(), "Must open SIGNATURE slot once to preload FIR");
+        assertEquals(2, dualSlotBridge.getClosedSessionCount(), "Both PKCS#11 sessions must execute C_Logout before returning");
+        assertFalse(dualSlotBridge.isActiveSessionOpen(), "No PKCS#11 session may remain open");
+
+        // 3. Authentication result strictly used AUT certificate
+        X509Certificate authCert = parsePemCertificate(authResult.clientCertificatePem());
+        assertTrue(authCert.getKeyUsage()[0]);
+        assertFalse(authCert.getKeyUsage()[1]);
+
+        // 4. getSigningCertificateWithoutPin() immediately returns cached FIR (Non-Repudiation) PEM without opening PKCS#11
+        CryptoService.SigningCertificateInfo preloadedFir = dualSlotCrypto.getSigningCertificateWithoutPin();
+        assertNotNull(preloadedFir.certificatePem(), "FIR signing certificate PEM must be cached after signAuthChallenge");
+        assertEquals("71234567", preloadedFir.certificateDni());
+        assertEquals(
+                dualSlotBridge.getSignCertificate().getSerialNumber().toString(16).toUpperCase(),
+                preloadedFir.certificateSerialNumber()
+        );
+        X509Certificate firCert = parsePemCertificate(preloadedFir.certificatePem());
+        assertTrue(firCert.getKeyUsage()[1], "Preloaded signing certificate MUST carry Non-Repudiation KeyUsage");
+        assertEquals(1, dualSlotBridge.getSignSessionOpenCount(), "getSigningCertificateWithoutPin() must read RAM cache without opening PKCS#11");
+    }
+
+    @Test
+    void testSignAuthChallengeBestEffortPreloadFailureIsNonFatalAndWrongPinNeverOpensSignatureSlot() throws Exception {
+        TestSoftTokenPkcs11Bridge dualSlotBridge = new TestSoftTokenPkcs11Bridge(
+                config,
+                "71234567",
+                "JUAN PEREZ GARCIA",
+                true
+        );
+        CryptoService dualSlotCrypto = new CryptoService(config, readerManager, dualSlotBridge);
+        String nonceHex = "a4f891e204b7c9103f8a12d4e567890123456789abcdef0123456789abcdef01";
+
+        // 1. Wrong PIN must fail on slot 0 and NEVER probe slot 1 (preserving hardware retry counter)
+        char[] wrongPin = new char[]{'0', '0', '0', '0'};
+        CryptoOperationException wrongPinEx = assertThrows(
+                CryptoOperationException.class,
+                () -> dualSlotCrypto.signAuthChallenge(wrongPin, nonceHex)
+        );
+        assertEquals(ErrorCode.PIN_INCORRECT, wrongPinEx.getErrorCode());
+        assertEquals(2, wrongPinEx.getAttemptsRemaining());
+        assertEquals(0, dualSlotBridge.getSignSessionOpenCount(), "SIGNATURE slot must never be probed when AUTHENTICATION PIN fails");
+        for (char c : wrongPin) {
+            assertEquals('\0', c);
+        }
+
+        // 2. If SIGNATURE slot throws an unexpected PKCS#11 error during best-effort preload, authentication still succeeds
+        dualSlotBridge.setFailSignatureSlotOpen(true);
+        char[] validPin = new char[]{'6', '5', '4', '3', '2', '1'};
+        AuthChallengeResult authResult = dualSlotCrypto.signAuthChallenge(validPin, nonceHex);
+        assertNotNull(authResult.signedNonce());
+        for (char c : validPin) {
+            assertEquals('\0', c);
+        }
+        assertEquals(1, dualSlotBridge.getAuthSessionOpenCount());
+        assertEquals(1, dualSlotBridge.getSignSessionOpenCount());
+        assertEquals(1, dualSlotBridge.getClosedSessionCount());
+        assertNull(dualSlotCrypto.getSigningCertificateWithoutPin().certificatePem());
+    }
+
+    @Test
+    void testTryCacheNonRepudiationCertificateSupportsCertificateEntryPrioritizesKeyEntryAndSkipsInvalidCandidates() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        long now = System.currentTimeMillis();
+
+        // CA certificate with FIRMA in CN -> must be ignored because BasicConstraints cA=true
+        KeyPair caKp = kpg.generateKeyPair();
+        X509Certificate caCert = createCustomCert(
+                caKp,
+                "CN=RENIEC CA FIRMA DIGITAL, O=RENIEC, C=PE",
+                new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign | KeyUsage.nonRepudiation),
+                true,
+                new Date(now - 60_000L),
+                new Date(now + 86_400_000L),
+                BigInteger.valueOf(1001L)
+        );
+
+        // Expired FIR certificateEntry -> must be skipped
+        KeyPair expiredKp = kpg.generateKeyPair();
+        X509Certificate expiredFirCert = createCustomCert(
+                expiredKp,
+                "CN=TEST USER FIR, SERIALNUMBER=DNI23837036, O=RENIEC, C=PE",
+                new KeyUsage(KeyUsage.nonRepudiation | KeyUsage.digitalSignature),
+                false,
+                new Date(now - 172_800_000L),
+                new Date(now - 60_000L),
+                BigInteger.valueOf(1002L)
+        );
+
+        // Mismatched DNI FIR certificateEntry -> must be skipped when expectedDni="23837036"
+        KeyPair wrongDniKp = kpg.generateKeyPair();
+        X509Certificate wrongDniFirCert = createCustomCert(
+                wrongDniKp,
+                "CN=OTHER USER FIR, SERIALNUMBER=DNI99998888, O=RENIEC, C=PE",
+                new KeyUsage(KeyUsage.nonRepudiation | KeyUsage.digitalSignature),
+                false,
+                new Date(now - 60_000L),
+                new Date(now + 86_400_000L),
+                BigInteger.valueOf(1003L)
+        );
+
+        // Valid public-only certificateEntry (isCertificateEntry=true, isKeyEntry=false)
+        KeyPair certOnlyKp = kpg.generateKeyPair();
+        X509Certificate certEntryFir = createCustomCert(
+                certOnlyKp,
+                "CN=TEST USER FIR, SERIALNUMBER=PNOPE-23837036, O=RENIEC, C=PE",
+                new KeyUsage(KeyUsage.nonRepudiation | KeyUsage.digitalSignature),
+                false,
+                new Date(now - 60_000L),
+                new Date(now + 86_400_000L),
+                BigInteger.valueOf(0x2A01L)
+        );
+
+        KeyStore certEntryKs = KeyStore.getInstance("PKCS12");
+        certEntryKs.load(null, null);
+        certEntryKs.setCertificateEntry("reniec-ca", caCert);
+        certEntryKs.setCertificateEntry("expired-fir", expiredFirCert);
+        certEntryKs.setCertificateEntry("wrong-dni-fir", wrongDniFirCert);
+        certEntryKs.setCertificateEntry("public-fir-cert", certEntryFir);
+
+        cryptoService.clearCachedSigningCertificate();
+        assertTrue(cryptoService.tryCacheNonRepudiationCertificate(certEntryKs, "23837036"));
+        CryptoService.SigningCertificateInfo cachedFromCertEntry = cryptoService.getSigningCertificateWithoutPin();
+        assertEquals("23837036", cachedFromCertEntry.certificateDni());
+        assertEquals("2A01", cachedFromCertEntry.certificateSerialNumber());
+
+        // When both isCertificateEntry and isKeyEntry exist, isKeyEntry must take priority
+        KeyPair keyEntryKp = kpg.generateKeyPair();
+        X509Certificate keyEntryFir = createCustomCert(
+                keyEntryKp,
+                "CN=TEST USER FIR, SERIALNUMBER=PNOPE-23837036, O=RENIEC, C=PE",
+                new KeyUsage(KeyUsage.nonRepudiation | KeyUsage.digitalSignature),
+                false,
+                new Date(now - 60_000L),
+                new Date(now + 86_400_000L),
+                BigInteger.valueOf(0x3B02L)
+        );
+
+        KeyStore mixedKs = KeyStore.getInstance("PKCS12");
+        mixedKs.load(null, null);
+        mixedKs.setCertificateEntry("public-fir-cert", certEntryFir);
+        mixedKs.setKeyEntry("private-fir-key", keyEntryKp.getPrivate(), null, new Certificate[]{keyEntryFir});
+
+        cryptoService.clearCachedSigningCertificate();
+        assertTrue(cryptoService.tryCacheNonRepudiationCertificate(mixedKs, "23837036"));
+        CryptoService.SigningCertificateInfo cachedFromMixed = cryptoService.getSigningCertificateWithoutPin();
+        assertEquals("3B02", cachedFromMixed.certificateSerialNumber(), "isKeyEntry must be prioritized over isCertificateEntry");
+    }
+
     private static X509Certificate createSelfSignedCert(KeyPair kp, KeyUsage keyUsage) throws Exception {
         return createSelfSignedCertWithSubject(kp, "CN=TEST USER, SERIALNUMBER=DNI23837036, O=RENIEC, C=PE", keyUsage);
     }
 
     private static X509Certificate createSelfSignedCertWithSubject(KeyPair kp, String subjectDn, KeyUsage keyUsage) throws Exception {
         long now = System.currentTimeMillis();
+        return createCustomCert(
+                kp,
+                subjectDn,
+                keyUsage,
+                false,
+                new Date(now - 60_000L),
+                new Date(now + 86_400_000L),
+                BigInteger.valueOf(now)
+        );
+    }
+
+    private static X509Certificate createCustomCert(
+            KeyPair kp,
+            String subjectDn,
+            KeyUsage keyUsage,
+            boolean isCa,
+            Date notBefore,
+            Date notAfter,
+            BigInteger serial
+    ) throws Exception {
         X500Name name = new X500Name(subjectDn);
         JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
                 name,
-                BigInteger.valueOf(now),
-                new Date(now - 60_000L),
-                new Date(now + 86_400_000L),
+                serial,
+                notBefore,
+                notAfter,
                 name,
                 kp.getPublic()
         );
+        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(isCa));
         builder.addExtension(Extension.keyUsage, true, keyUsage);
         ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").setProvider("BC").build(kp.getPrivate());
         return new JcaX509CertificateConverter().setProvider("BC").getCertificate(builder.build(signer));
