@@ -8,7 +8,7 @@ import java.util.Properties;
  */
 public final class AgentVersion {
 
-    private static final String FALLBACK_VERSION = "1.0.0";
+    private static final String FALLBACK_VERSION = "1.0.6";
     private static final String VERSION_PROPERTIES_PATH = "/version.properties";
 
     private static final String VERSION;

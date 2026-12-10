@@ -359,6 +359,9 @@ public class Pkcs11Bridge {
             String alias = aliases.nextElement();
             Certificate cert = ks.getCertificate(alias);
             if (cert instanceof X509Certificate x509) {
+                if (x509.getBasicConstraints() >= 0) {
+                    continue;
+                }
                 boolean[] ku = x509.getKeyUsage();
                 boolean hasNonRepudiation = ku != null && ku.length > 1 && ku[1];
                 String subjectDn = x509.getSubjectX500Principal() != null
